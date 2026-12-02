@@ -15,7 +15,8 @@ mod image;
 mod register;
 mod service_auth;
 
-use std::sync::Arc;
+use futures::Stream as _;
+use std::{pin::Pin, sync::Arc, time::Instant};
 use twilight_cache_inmemory::InMemoryCache;
 use twilight_gateway::{EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 use twilight_http::Client as HttpClient;
@@ -89,11 +90,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // Spawn health + E2E preview server after the renderer exists so its match
     // image route exercises the same cache and browser used by Discord.
+    let is_dummy = cfg.discord_token.starts_with("dummy") || cfg.discord_token.is_empty();
+    let gateway_health = Arc::new(health::GatewayHealth::new(!is_dummy));
     let _handle = health::spawn_server(
         cfg.health_port,
         api.clone(),
         render_cache.clone(),
         image_service.clone(),
+        Arc::clone(&gateway_health),
     );
 
     // Initialize Discord gateway. Slash commands arrive via InteractionCreate,
@@ -132,7 +136,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .and_then(|s| s.parse::<u64>().ok().map(twilight_model::id::Id::new));
 
     // Check if we should skip gateway (dummy token or missing)
-    let is_dummy = cfg.discord_token.starts_with("dummy") || cfg.discord_token.is_empty();
     if is_dummy {
         tracing::warn!("Discord token is dummy — skipping gateway loop. Health server only.");
         // Keep the health server alive indefinitely
@@ -151,10 +154,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the process.
     let mut attempts: u32 = 0;
     loop {
+        gateway_health.reset("disconnected");
         let mut shard = Shard::new(ShardId::ONE, cfg.discord_token.clone(), intents);
+        // Observe SDK transitions even when its stream returns Pending after
+        // sending a heartbeat or changing connection state. No extra requests.
+        let mut observed = futures::stream::poll_fn(|cx| {
+            let result = Pin::new(&mut shard).poll_next(cx);
+            gateway_health.observe_poll(
+                shard.state(),
+                shard.latency().sent(),
+                shard.latency().received(),
+                shard.latency().periods(),
+                Instant::now(),
+            );
+            result
+        });
         let stream_ended = loop {
-            match shard.next_event(EventTypeFlags::all()).await {
+            match observed.next_event(EventTypeFlags::all()).await {
                 Some(Ok(event)) => {
+                    if let twilight_model::gateway::event::Event::GatewayHello(hello) = &event {
+                        gateway_health.hello(hello.heartbeat_interval);
+                    }
                     tokio::spawn(commands::handle_event(
                         event,
                         Arc::clone(&api),
@@ -176,6 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         };
         if stream_ended {
+            gateway_health.reset("backoff");
             attempts += 1;
             let backoff = (attempts.min(8) as u64) * 2; // 2s, 4s, ... capped at 16s
             tracing::warn!(

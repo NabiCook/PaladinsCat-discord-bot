@@ -3,7 +3,7 @@ services:
     build: .
     container_name: paladinscat-bot-rust
     restart: unless-stopped
-    env_file: .env
+    env_file: ${PALADINSCAT_RUNTIME_ROOT:?external runtime root required}/env/discord-bot.env
     environment:
       - RUST_LOG=${RUST_LOG:-info}
     ports:
