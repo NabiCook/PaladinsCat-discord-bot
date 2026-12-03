@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use twilight_gateway::ShardState;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -18,6 +19,152 @@ use axum::{Json, Router};
 use crate::api::{ApiClient, HistoryFilters};
 use crate::cache::RenderCache;
 use crate::image::ImageService;
+
+/// Passive, same-process gateway metadata. Never retain event payloads or sessions.
+pub struct GatewayHealth {
+    instance: String,
+    inner: Mutex<GatewayObservation>,
+}
+
+struct GatewayObservation {
+    enabled: bool,
+    state: &'static str,
+    epoch: u64,
+    interval: Option<Duration>,
+    sent: Option<Instant>,
+    acknowledged: Option<Instant>,
+    oldest_pending: Option<Instant>,
+    periods: u32,
+    observed: Instant,
+}
+
+impl GatewayHealth {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            instance: uuid::Uuid::new_v4().to_string(),
+            inner: Mutex::new(GatewayObservation {
+                enabled,
+                state: if enabled { "disconnected" } else { "disabled" },
+                epoch: 0,
+                interval: None,
+                sent: None,
+                acknowledged: None,
+                oldest_pending: None,
+                periods: 0,
+                observed: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn reset(&self, state: &'static str) {
+        let mut value = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        value.state = state;
+        value.interval = None;
+        value.sent = None;
+        value.acknowledged = None;
+        value.oldest_pending = None;
+        value.periods = 0;
+        value.observed = Instant::now();
+    }
+
+    pub fn hello(&self, interval_ms: u64) {
+        let mut value = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        value.epoch = value.epoch.saturating_add(1);
+        value.interval = (interval_ms > 0).then(|| Duration::from_millis(interval_ms));
+        value.sent = None;
+        value.acknowledged = None;
+        value.oldest_pending = None;
+        value.periods = 0;
+    }
+
+    /// Called after every SDK poll, including Pending. SDK accepted ACK periods
+    /// exclude unsolicited ACKs. Keep the oldest pending send: Twilight accepts
+    /// any inbound event for its reconnect rule, whereas ACK health is stricter.
+    pub fn observe_poll(
+        &self,
+        state: ShardState,
+        sent: Option<Instant>,
+        received: Option<Instant>,
+        periods: u32,
+        now: Instant,
+    ) {
+        let mut value = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        value.observed = now;
+        value.state = match state {
+            ShardState::Active => "active",
+            ShardState::Identifying => "identifying",
+            ShardState::Resuming => "resuming",
+            ShardState::Disconnected { .. } => "disconnected",
+            ShardState::FatallyClosed => "fatal",
+        };
+        if matches!(
+            state,
+            ShardState::Disconnected { .. } | ShardState::FatallyClosed
+        ) {
+            value.interval = None;
+            value.sent = None;
+            value.acknowledged = None;
+            value.oldest_pending = None;
+            value.periods = 0;
+            return;
+        }
+        if periods < value.periods {
+            value.acknowledged = None;
+            value.oldest_pending = None;
+            value.periods = 0;
+        }
+        if sent != value.sent {
+            value.sent = sent;
+            if let Some(sent) = sent {
+                value.oldest_pending.get_or_insert(sent);
+            }
+        }
+        if periods > value.periods {
+            if let Some(received) = received {
+                value.acknowledged = Some(received);
+                value.oldest_pending = None;
+                value.periods = periods;
+            }
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> serde_json::Value {
+        let value = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let age = |instant: Option<Instant>| {
+            instant.map(|instant| {
+                now.saturating_duration_since(instant)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            })
+        };
+        let interval = value
+            .interval
+            .map(|interval| interval.as_millis().min(u64::MAX as u128) as u64);
+        let sent_age = age(value.sent);
+        let pending_age = age(value.oldest_pending);
+        let ack_overdue = interval
+            .zip(pending_age)
+            .is_some_and(|(limit, age)| age >= limit);
+        let send_overdue = interval
+            .zip(sent_age)
+            .is_some_and(|(limit, age)| age >= limit);
+        let ready = value.enabled
+            && value.state == "active"
+            && value.epoch > 0
+            && interval.is_some()
+            && value.periods > 0
+            && value.acknowledged.is_some()
+            && value.sent.is_some()
+            && !ack_overdue
+            && !send_overdue;
+        serde_json::json!({"schema_version":1,"instance_id":self.instance,"enabled":value.enabled,
+            "state":value.state,"connection_epoch":value.epoch,"authenticated_ready":value.state=="active",
+            "heartbeat_interval_ms":interval,"last_heartbeat_sent_age_ms":sent_age,
+            "last_ack_age_ms":age(value.acknowledged),"outstanding_ack_age_ms":pending_age,
+            "accepted_ack_count":value.periods,"observer_age_ms":age(Some(value.observed)),
+            "ack_overdue":ack_overdue,"send_overdue":send_overdue,"ready":ready})
+    }
+}
 
 // ── Shared state ──────────────────────────────────────────────────────────────
 
@@ -34,6 +181,7 @@ pub struct AppState {
     pub api: Arc<ApiClient>,
     pub render_cache: Arc<RenderCache>,
     pub image_service: Option<Arc<ImageService>>,
+    pub gateway: Arc<GatewayHealth>,
 
     // Metrics (wrapped in Arc so AppState: Clone)
     commands_processed: Arc<AtomicU64>,
@@ -53,11 +201,13 @@ impl AppState {
         api: Arc<ApiClient>,
         render_cache: Arc<RenderCache>,
         image_service: Option<Arc<ImageService>>,
+        gateway: Arc<GatewayHealth>,
     ) -> Self {
         Self {
             api,
             render_cache,
             image_service,
+            gateway,
             commands_processed: Arc::new(AtomicU64::new(0)),
             last_latency_ms: Arc::new(AtomicU64::new(0)),
             total_latency_ms: Arc::new(AtomicU64::new(0)),
@@ -108,8 +258,9 @@ pub fn spawn_server(
     api: Arc<ApiClient>,
     render_cache: Arc<RenderCache>,
     image_service: Option<Arc<ImageService>>,
+    gateway: Arc<GatewayHealth>,
 ) -> tokio::task::JoinHandle<Result<(), std::io::Error>> {
-    let state = AppState::new(api, render_cache, image_service);
+    let state = AppState::new(api, render_cache, image_service, gateway);
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/", get(root_handler))
@@ -154,6 +305,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
         "service": "paladinscat-discord-bot",
         "bot_mode": "rust",
         "metrics": state.health_metrics(),
+        "gateway": state.gateway.snapshot(Instant::now()),
         "render": render
     }))
 }
@@ -563,5 +715,83 @@ async fn preview_random(state: &AppState, params: &HashMap<String, String>) -> s
     match state.api.champions().await {
         Ok(data) => serde_json::json!({"type":"random","kind":kind,"candidates":data}),
         Err(error) => serde_json::json!({"type":"random","error":error.message}),
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    #[test]
+    fn readiness_requires_current_hello_active_and_sdk_accepted_ack() {
+        let tracker = GatewayHealth::new(true);
+        let start = Instant::now();
+        tracker.hello(1000);
+        tracker.observe_poll(ShardState::Active, Some(start), None, 0, start);
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+        // An unsolicited ACK does not increment SDK periods and cannot admit readiness.
+        tracker.observe_poll(ShardState::Active, Some(start), Some(start), 0, start);
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+        tracker.observe_poll(ShardState::Active, Some(start), Some(start), 1, start);
+        assert_eq!(tracker.snapshot(start)["ready"], true);
+        tracker.observe_poll(ShardState::Resuming, Some(start), Some(start), 1, start);
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+    }
+
+    #[test]
+    fn new_sends_preserve_ack_and_oldest_pending_deadline() {
+        let tracker = GatewayHealth::new(true);
+        let start = Instant::now();
+        tracker.hello(1000);
+        tracker.observe_poll(ShardState::Active, Some(start), Some(start), 1, start);
+        let next = start + Duration::from_millis(900);
+        tracker.observe_poll(ShardState::Active, Some(next), None, 1, next);
+        let snapshot = tracker.snapshot(next);
+        assert_eq!(snapshot["last_ack_age_ms"], 900);
+        assert_eq!(snapshot["ready"], true);
+        // Further sends/non-ACK events cannot reset the missing ACK deadline.
+        let later = start + Duration::from_millis(1800);
+        tracker.observe_poll(ShardState::Active, Some(later), None, 1, later);
+        let expired = tracker.snapshot(start + Duration::from_millis(1900));
+        assert_eq!(expired["ack_overdue"], true);
+        assert_eq!(expired["ready"], false);
+    }
+
+    #[test]
+    fn frozen_poll_loop_new_hello_and_backoff_cannot_reuse_old_ready() {
+        let tracker = GatewayHealth::new(true);
+        let start = Instant::now();
+        tracker.hello(1000);
+        tracker.observe_poll(ShardState::Active, Some(start), Some(start), 1, start);
+        assert_eq!(
+            tracker.snapshot(start + Duration::from_millis(1000))["send_overdue"],
+            true
+        );
+        tracker.hello(1000);
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+        tracker.observe_poll(ShardState::Active, Some(start), Some(start), 1, start);
+        tracker.observe_poll(ShardState::FatallyClosed, None, None, 1, start);
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+        assert_eq!(
+            tracker.snapshot(start)["last_ack_age_ms"],
+            serde_json::Value::Null
+        );
+        tracker.reset("backoff");
+        assert_eq!(tracker.snapshot(start)["ready"], false);
+        assert_eq!(
+            GatewayHealth::new(false).snapshot(start)["state"],
+            "disabled"
+        );
+        let encoded = tracker.snapshot(start).to_string();
+        for forbidden in [
+            "token",
+            "session_id",
+            "sequence",
+            "guild",
+            "user",
+            "resume_url",
+        ] {
+            assert!(!encoded.contains(forbidden));
+        }
     }
 }
