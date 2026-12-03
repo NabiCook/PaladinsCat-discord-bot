@@ -426,12 +426,12 @@ pub fn all_command_definitions(social_commands_enabled: bool) -> Vec<Command> {
 /// Replace the global command set over Discord HTTP with social commands disabled; propagate the
 /// Discord request error. No guild overrides are cleared by this helper.
 ///
-/// I/O: `&Client`, `Id<ApplicationMarker>` -> `Result<RegistrationResult, twilight_http::Error>`
+/// I/O: `&Client`, `Id<ApplicationMarker>` -> `Result<RegistrationResult, Box<twilight_http::Error>>`
 /// refs: doc: documents/05-operations/runbooks/discord-bot.md
 pub async fn register_global_commands(
     http: &Client,
     application_id: Id<ApplicationMarker>,
-) -> Result<RegistrationResult, twilight_http::Error> {
+) -> Result<RegistrationResult, Box<twilight_http::Error>> {
     let commands = all_command_definitions(false);
     http.interaction(application_id)
         .set_global_commands(&commands)
@@ -449,14 +449,14 @@ pub async fn register_global_commands(
 /// Replace the selected guild command set over Discord HTTP and propagate request failures; global
 /// commands are unchanged.
 ///
-/// I/O: `&Client`, `Id<ApplicationMarker>`, `Id<GuildMarker>`, `bool` (social enabled) -> `Result<RegistrationResult, twilight_http::Error>`
+/// I/O: `&Client`, `Id<ApplicationMarker>`, `Id<GuildMarker>`, `bool` (social enabled) -> `Result<RegistrationResult, Box<twilight_http::Error>>`
 /// refs: doc: documents/05-operations/runbooks/discord-bot.md
 pub async fn register_guild_commands(
     http: &Client,
     application_id: Id<ApplicationMarker>,
     guild_id: Id<GuildMarker>,
     social_commands_enabled: bool,
-) -> Result<RegistrationResult, twilight_http::Error> {
+) -> Result<RegistrationResult, Box<twilight_http::Error>> {
     let commands = all_command_definitions(social_commands_enabled);
     http.interaction(application_id)
         .set_guild_commands(guild_id, &commands)
@@ -473,13 +473,13 @@ pub async fn register_guild_commands(
 ///
 /// Replace the guild command set with an empty array over Discord HTTP; propagate request failures.
 ///
-/// I/O: `&Client`, `Id<ApplicationMarker>`, `Id<GuildMarker>` -> `Result<(), twilight_http::Error>`
+/// I/O: `&Client`, `Id<ApplicationMarker>`, `Id<GuildMarker>` -> `Result<(), Box<twilight_http::Error>>`
 /// refs: doc: documents/05-operations/runbooks/discord-bot.md
 pub async fn clear_guild_commands(
     http: &Client,
     application_id: Id<ApplicationMarker>,
     guild_id: Id<GuildMarker>,
-) -> Result<(), twilight_http::Error> {
+) -> Result<(), Box<twilight_http::Error>> {
     http.interaction(application_id)
         .set_guild_commands(guild_id, &[])
         .await?;
@@ -492,7 +492,7 @@ pub async fn clear_guild_commands(
 /// distinct connected guild override. Primary registration errors propagate; cleanup failures are
 /// counted in the successful result.
 ///
-/// I/O: `&Client`, `Id<ApplicationMarker>`, `Option<Id<GuildMarker>>` (dev guild), `&[Id<GuildMarker>]` (connected), `bool` (social enabled) -> `Result<RegistrationResult, twilight_http::Error>`
+/// I/O: `&Client`, `Id<ApplicationMarker>`, `Option<Id<GuildMarker>>` (dev guild), `&[Id<GuildMarker>]` (connected), `bool` (social enabled) -> `Result<RegistrationResult, Box<twilight_http::Error>>`
 /// refs: doc: documents/05-operations/runbooks/discord-bot.md
 pub async fn register_commands(
     http: &Client,
@@ -500,7 +500,7 @@ pub async fn register_commands(
     development_guild_id: Option<Id<GuildMarker>>,
     connected_guild_ids: &[Id<GuildMarker>],
     social_commands_enabled: bool,
-) -> Result<RegistrationResult, twilight_http::Error> {
+) -> Result<RegistrationResult, Box<twilight_http::Error>> {
     if let Some(guild_id) = development_guild_id {
         register_guild_commands(http, application_id, guild_id, social_commands_enabled).await
     } else {
@@ -519,7 +519,7 @@ async fn register_and_clear_guilds(
     application_id: Id<ApplicationMarker>,
     guild_ids: &[Id<GuildMarker>],
     social_commands_enabled: bool,
-) -> Result<RegistrationResult, twilight_http::Error> {
+) -> Result<RegistrationResult, Box<twilight_http::Error>> {
     let commands = all_command_definitions(social_commands_enabled);
     http.interaction(application_id)
         .set_global_commands(&commands)
